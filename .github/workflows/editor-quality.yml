@@ -1,0 +1,75 @@
+name: Forge editor Windows validation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/editor-quality.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: forge-editor-quality
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.repository == 'Luncor/ForgeRichEditor-Updates' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      FORGE_SHA: 'fc71691efbad2130dfbfc7f616b2107df9f5eba2'
+    steps:
+      - name: Verify approved source revision
+        shell: pwsh
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            if (!$env:SOURCE_TOKEN -or $env:FORGE_SHA -notmatch '^[a-f0-9]{40}$') { throw 'Invalid configuration.' }
+            $headers = @{ Authorization = "Bearer $env:SOURCE_TOKEN"; Accept = 'application/vnd.github+json' }
+            $branch = Invoke-RestMethod -Uri 'https://api.github.com/repos/Luncor/ForgeRichEditor/branches/development' -Headers $headers
+            if ($branch.commit.sha -ne $env:FORGE_SHA) { throw 'Revision mismatch.' }
+          } catch { throw 'Approved editor revision could not be verified.' }
+          Write-Host 'Approved editor revision verified.'
+      - name: Checkout approved private source
+        uses: actions/checkout@v5
+        with:
+          repository: Luncor/ForgeRichEditor
+          ref: ${{ env.FORGE_SHA }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: forge
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify editor tests and versioned packages
+        shell: pwsh
+        working-directory: forge
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:FORGE_SHA) { throw 'Source SHA mismatch.' }
+          $log = Join-Path $env:RUNNER_TEMP 'editor-private.log'
+          $feed = Join-Path $env:RUNNER_TEMP 'editor-private-feed'
+          function Invoke-PrivateDotnet {
+            param([string]$Label, [string[]]$Arguments)
+            dotnet @Arguments *> $log
+            if ($LASTEXITCODE -ne 0) { throw "$Label failed. Run the private diagnostic workflow for details." }
+            Write-Host "PASS: $Label"
+          }
+          try {
+            Invoke-PrivateDotnet -Label 'Upstream editor tests' -Arguments @('test','upstream/AvaloniaRichEditor.slnx','-c','Release','--logger','console;verbosity=minimal')
+            Invoke-PrivateDotnet -Label 'Independent host integration tests' -Arguments @('test','tests/ForgeRichEditor.IntegrationTests/ForgeRichEditor.IntegrationTests.csproj','-c','Release','--filter','Category!=Performance','--logger','console;verbosity=minimal')
+            foreach ($project in @('src/ForgeRichEditor.Core/ForgeRichEditor.Core.csproj','upstream/src/AvaloniaRichEditor/AvaloniaRichEditor.csproj','src/ForgeRichEditor.Avalonia/ForgeRichEditor.Avalonia.csproj')) {
+              Invoke-PrivateDotnet -Label 'Editor package build' -Arguments @('pack',$project,'-c','Release','-o',$feed,'-p:ForgeIntegrationPack=true')
+            }
+            foreach ($id in @('ForgeRichEditor.Core','ForgeRichEditor.Engine','ForgeRichEditor.Avalonia')) {
+              if (!(Test-Path (Join-Path $feed "$id.0.1.0-preview.5.nupkg"))) { throw 'Expected versioned package missing.' }
+            }
+            Write-Host 'PASS: all expected versioned packages verified.'
+          } finally {
+            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $feed -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Clean up private source
+        if: always()
+        shell: pwsh
+        run: Remove-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'forge') -Recurse -Force -ErrorAction SilentlyContinue
