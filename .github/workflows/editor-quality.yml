@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     env:
-      FORGE_SHA: 'b0c8773299d58d848d19d03464f20eb485f3cb43'
+      FORGE_SHA: 'd01263b80dcd37bbdd837b9ae2ee8d8239af964d'
     steps:
       - name: Verify approved source revision
         shell: pwsh
